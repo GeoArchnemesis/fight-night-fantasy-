@@ -307,6 +307,38 @@ function normalizePhone(raw){
   return digits;
 }
 
+// Shared hardening for the "disable a button, await one server call, re-enable
+// it in every outcome" pattern used all over this file (auth submit, PvP
+// create/join/start, AI difficulty start): every one of those awaited calls
+// had no timeout, so a request that never settles (dropped connection,
+// stalled request) left its button disabled forever with no console trace
+// -- same bug shape as PVP_RESULTS_RPC_TIMEOUT_MS/AUTH_APPLY_USER_TIMEOUT_MS
+// below, just for single-shot UI actions instead of a retried background
+// flow. 9s matches those two: comfortably above a normal round trip for a
+// single call even on slow/flaky mobile data, short enough that a user
+// looking at a "...-ება…" loading label isn't stuck for long before
+// getting the button back.
+const UI_ACTION_TIMEOUT_MS = 9000;
+function withTimeout(maybeThenable, label){
+  // Promise.resolve(...) adapts a lazy postgrest-js thenable (sb.rpc()/
+  // .from()) into a real Promise exactly once -- same reasoning as
+  // onPvpRoomFinished's rpcPromise below -- and is a harmless no-op for an
+  // already-real Promise (sb.auth.*, sb.functions.invoke, a plain async
+  // function call), so every call site below can pass either kind through
+  // this one helper.
+  const realPromise = Promise.resolve(maybeThenable);
+  realPromise.catch(()=>{}); // silence "unhandled rejection" if this loses the race below
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject)=>{
+    timeoutId = setTimeout(()=>{
+      const err = new Error(`${label} timed out after ${UI_ACTION_TIMEOUT_MS}ms`);
+      err.isUiActionTimeout = true; // lets a catch block log/identify this apart from a genuine thrown error
+      reject(err);
+    }, UI_ACTION_TIMEOUT_MS);
+  });
+  return Promise.race([realPromise, timeoutPromise]).finally(()=> clearTimeout(timeoutId));
+}
+
 async function doQuizAuthSubmit(){
   const email = (document.getElementById('quizAuthEmail').value || '').trim();
   const pass = document.getElementById(_authModalMode === 'signup' ? 'quizAuthPassReg' : 'quizAuthPassLogin').value || '';
@@ -326,11 +358,11 @@ async function doQuizAuthSubmit(){
       // შენიშვნა: sb.rpc(...) არ არის სრული Promise — მხოლოდ .then()-ს
       // ახორციელებს, .catch()-ს პირდაპირ (await-ის გარეშე) ვერ მიადევნებ,
       // თორემ "is not a function" გაიჭრება. აქ უბრალოდ ვუცდით {data,error}-ს.
-      const { data: taken, error: nickCheckErr } = await sb.rpc('is_nick_taken', { p_nick: nick, p_exclude_user_id: null });
+      const { data: taken, error: nickCheckErr } = await withTimeout(sb.rpc('is_nick_taken', { p_nick: nick, p_exclude_user_id: null }), 'is_nick_taken');
       if(nickCheckErr) console.warn('[quiz] is_nick_taken failed:', nickCheckErr);
       if(taken){ showAuthError('ეს სახელი უკვე დაკავებულია - სცადე სხვა'); return; }
 
-      const { data, error } = await sb.auth.signUp({ email, password: pass, options:{ data:{ nick } } });
+      const { data, error } = await withTimeout(sb.auth.signUp({ email, password: pass, options:{ data:{ nick } } }), 'signUp');
       if(error){
         showAuthError(/already registered|already been registered/.test(error.message||'') ? 'ეს ელ. ფოსტა უკვე რეგისტრირებულია - სცადე შესვლა' : error.message);
         return;
@@ -351,7 +383,7 @@ async function doQuizAuthSubmit(){
       // ახალ login-with-identifier edge function-ზე (resolve+signIn
       // სერვერის მხარეს, რეალური მეილი ბრაუზერამდე არასდროს აღწევს).
       if(email.includes('@')){
-        const { error } = await sb.auth.signInWithPassword({ email, password: pass });
+        const { error } = await withTimeout(sb.auth.signInWithPassword({ email, password: pass }), 'signInWithPassword');
         if(error){ showAuthError('არასწორი მეილი ან პაროლი'); return; }
       } else {
         // R6: a phone-shaped identifier (digits/spaces/dashes/+/parens only)
@@ -360,14 +392,18 @@ async function doQuizAuthSubmit(){
         // spaces/dashes/+/parens), so this can't mangle a nickname login.
         const identifier = /^[\d\s()+-]+$/.test(email) ? normalizePhone(email) : email;
         let resp;
-        try{ resp = await sb.functions.invoke('login-with-identifier', { body: { identifier, password: pass } }); }
-        catch(e){ resp = { data: null, error: e }; }
+        try{ resp = await withTimeout(sb.functions.invoke('login-with-identifier', { body: { identifier, password: pass } }), 'login-with-identifier'); }
+        catch(e){
+          if(e && e.isUiActionTimeout) console.warn('[quiz] ' + e.message);
+          resp = { data: null, error: e };
+        }
         if(resp.error || !resp.data || !resp.data.ok || !resp.data.session){ showAuthError('არასწორი მეილი ან პაროლი'); return; }
-        const { error: setErr } = await sb.auth.setSession({ access_token: resp.data.session.access_token, refresh_token: resp.data.session.refresh_token });
+        const { error: setErr } = await withTimeout(sb.auth.setSession({ access_token: resp.data.session.access_token, refresh_token: resp.data.session.refresh_token }), 'setSession');
         if(setErr){ showAuthError('არასწორი მეილი ან პაროლი'); return; }
       }
     }
   }catch(e){
+    if(e && e.isUiActionTimeout) console.warn('[quiz] ' + e.message);
     showAuthError('დაფიქსირდა შეცდომა - სცადე თავიდან.');
   }finally{
     // every outcome (error, success, or the "confirm your email" pending
@@ -503,13 +539,39 @@ let currentAuthUser = null; // თუ null-ია — ვიზიტორი �
 let _authAccessToken = null;
 
 let _authApplying = false;
+// How long applyAuthSession waits for fetchAuthUser's 'users' query before
+// giving up on that one attempt -- same bug/fix shape as
+// PVP_RESULTS_RPC_TIMEOUT_MS below: fetchAuthUser's inner query has no
+// timeout of its own, so a request that never settles left _authApplying
+// stuck true forever, which then made every later applyAuthSession call a
+// silent no-op for good (the guard right below), including real session
+// events like a token refresh or a fresh sign-in.
+const AUTH_APPLY_USER_TIMEOUT_MS = 9000;
 async function applyAuthSession(session){
   if(!session) return;
   _authAccessToken = session.access_token;
   if(_authApplying) return;
   _authApplying = true;
   try{
-    const user = await fetchAuthUser(session);
+    let user;
+    try{
+      let timeoutId;
+      const timeoutPromise = new Promise((_, reject)=>{
+        timeoutId = setTimeout(()=> reject(new Error(`fetchAuthUser timed out after ${AUTH_APPLY_USER_TIMEOUT_MS}ms`)), AUTH_APPLY_USER_TIMEOUT_MS);
+      });
+      try{
+        user = await Promise.race([fetchAuthUser(session), timeoutPromise]);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }catch(e){
+      // Same "stay retriable" contract as onPvpRoomFinished's own timeout
+      // handling: _authApplying is cleared in the finally below either way,
+      // so the next SIGNED_IN/TOKEN_REFRESHED event (or getSession() call)
+      // gets a clean attempt instead of being silently dropped.
+      console.warn('[quiz] applyAuthSession: fetchAuthUser timed out or failed, will retry on next session event:', e);
+      return;
+    }
     currentAuthUser = user;
     updateAuthNav(user);
     // ნავიდან "შესვლა"/"რეგისტრაცია" ღილაკით გახსნილ მოდალსაც (pending
@@ -639,7 +701,7 @@ function show(id){
   // იგივე პატერნი screen-pvp-wait-ის fallback პოლინგისთვის (იხ.
   // startPvpWaitPolling) -- ამ ეკრანიდან ნებისმიერ სხვაზე გადასვლისას
   // ყოველთვის წყდება აქ, ერთ ადგილას.
-  if(id !== "screen-pvp-wait") stopPvpWaitPolling();
+  if(id !== "screen-pvp-wait"){ stopPvpWaitPolling(); stopPvpResultsWatchdog(); }
   // იგივე screen-pvp-lobby-ისთვის (იხ. startPvpLobbyPolling).
   if(id !== "screen-pvp-lobby") stopPvpLobbyPolling();
   // ბარათების ბრძოლის დასრულების ეკრანზე (strips-ის ანიმაცია + ქულების
@@ -1327,7 +1389,13 @@ function buildDifficultyPicker(action, { onReady, startLabel, onStart }){
   async function startDifficulty(){
     startBtn.disabled = true;
     startBtn.textContent = "იტვირთება…";
-    const res = await (onStart ? onStart() : beginQuiz());
+    let res;
+    try{
+      res = await withTimeout(onStart ? onStart() : beginQuiz(), 'startDifficulty');
+    }catch(e){
+      if(e && e.isUiActionTimeout) console.warn('[quiz] ' + e.message);
+      res = { ok:false };
+    }
     if(res && res.ok === false){
       note.innerHTML = res.message || "⚠️ კითხვები ვერ ჩაიტვირთა სერვერიდან.<br>სცადე მოგვიანებით.";
       note.style.color = "#ff5247";
@@ -1398,7 +1466,7 @@ function showGuessAIStart(action){
    დანარჩენებს" ეკრანზე გადადის, სანამ ოთახის ყველა მოთამაშე არ
    დაასრულებს (PRD §2.4 — ჯგუფურ რეჟიმში კითხვა-კითხვაზე reveal არ არის).
    ============================================================ */
-let PVP = null; // { roomId, code, isHost, myId, myName, maxPlayers, players, started, resultsShown }
+let PVP = null; // { roomId, code, isHost, myId, myName, maxPlayers, players, started, resultsShown, resultsLoading, resultsWaitStartedAt, resultsAttempts }
 
 // Game recovery: a player who navigates away from this page during a live
 // PvP game has no way back in otherwise -- the server already supports
@@ -1479,6 +1547,7 @@ window.addEventListener("pagehide", sendQuizMarkAwayKeepalive);
 
 function resetPvp(){
   stopPvpWaitPolling();
+  stopPvpResultsWatchdog();
   stopPvpLobbyPolling();
   stopGuessWhoAfkWatch();
   if(PVP){
@@ -1632,7 +1701,7 @@ async function createPvpRoom(level, answerTimeSeconds){
   const btn = $("#pvp-create-btn");
   btn.disabled = true; btn.textContent = "იქმნება…";
   try{
-    const { data, error } = await sb.rpc('create_quiz_room', { p_game_type: S.gameType || 'quiz', p_level: level, p_category: S.category || 'UFC' });
+    const { data, error } = await withTimeout(sb.rpc('create_quiz_room', { p_game_type: S.gameType || 'quiz', p_level: level, p_category: S.category || 'UFC' }), 'create_quiz_room');
     if(error || !data || !data.length){
       showQuizToast("ოთახის შექმნა ვერ მოხერხდა: " + pvpErrorMessage(error), 3500);
       btn.disabled = false; btn.textContent = "ოთახის შექმნა";
@@ -1647,11 +1716,15 @@ async function createPvpRoom(level, answerTimeSeconds){
     // of blocking room creation over a non-critical setting.
     if(answerTimeSeconds !== undefined){
       try{
-        await sb.rpc('set_quiz_room_answer_time', { p_room_id: row.room_id, p_seconds: answerTimeSeconds });
-      }catch(e){ console.warn("[quiz] set_quiz_room_answer_time failed:", e); }
+        await withTimeout(sb.rpc('set_quiz_room_answer_time', { p_room_id: row.room_id, p_seconds: answerTimeSeconds }), 'set_quiz_room_answer_time');
+      }catch(e){
+        if(e && e.isUiActionTimeout) console.warn('[quiz] ' + e.message);
+        else console.warn("[quiz] set_quiz_room_answer_time failed:", e);
+      }
     }
     enterPvpLobby({ roomId: row.room_id, code: row.code, isHost: true, questions: row.questions });
   }catch(e){
+    if(e && e.isUiActionTimeout) console.warn('[quiz] ' + e.message);
     showQuizToast("დაფიქსირდა შეცდომა - სცადე თავიდან.", 3500);
     btn.disabled = false; btn.textContent = "ოთახის შექმნა";
   }
@@ -1666,7 +1739,7 @@ async function joinPvpRoom(codeRaw){
   const btn = $("#pvp-join-btn");
   btn.disabled = true; btn.textContent = "შედის…";
   try{
-    const { data, error } = await sb.rpc('join_quiz_room', { p_code: code });
+    const { data, error } = await withTimeout(sb.rpc('join_quiz_room', { p_code: code }), 'join_quiz_room');
     if(error || !data || !data.length){
       err.textContent = pvpErrorMessage(error);
       err.style.display = "block";
@@ -1686,6 +1759,7 @@ async function joinPvpRoom(codeRaw){
     updateLandAbout();
     enterPvpLobby({ roomId: row.room_id, code, isHost: false, questions: row.questions });
   }catch(e){
+    if(e && e.isUiActionTimeout) console.warn('[quiz] ' + e.message);
     err.textContent = "დაფიქსირდა შეცდომა - სცადე თავიდან.";
     err.style.display = "block";
     btn.disabled = false; btn.textContent = "ოთახში შესვლა";
@@ -1706,6 +1780,8 @@ function enterPvpLobby({ roomId, code, isHost, questions }){
     started: false,
     resultsShown: false,
     resultsLoading: false,
+    resultsWaitStartedAt: null, // set once by onPvpRoomFinished's first attempt -- also gates starting the results watchdog, see startPvpResultsWatchdog
+    resultsAttempts: 0,
     answerTimeSeconds: null, // guess-who only -- fetched below, see pvpAnswerTimeOff()
   };
   fetchPvpAnswerTime();
@@ -1864,6 +1940,36 @@ function startPvpWaitPolling(){
   _pvpWaitInterval = setInterval(refreshPvpPlayers, 4000);
 }
 
+// Last-resort recovery net for onPvpRoomFinished, independent of the 4s
+// poll/Realtime retries above: those both just call onPvpRoomFinished()
+// again, which is a no-op whenever PVP.resultsLoading is already true --
+// so if that flag ever got stuck true for a reason other than the one
+// fixed one (the 9s get_quiz_results timeout, see PVP_RESULTS_RPC_TIMEOUT_MS),
+// every one of those retries would silently do nothing forever and the
+// player would never leave this screen. This timer deliberately does not
+// read resultsLoading to decide anything -- it force-clears it and asks
+// for a fresh attempt, unconditionally, every 15s for as long as the game
+// says it's over but results still haven't rendered. Started once (from
+// onPvpRoomFinished -- see the very top of that function, BEFORE its own
+// resultsLoading guard, specifically so a flag stuck on the very first
+// call can't also prevent the watchdog from ever starting); idempotent
+// (a no-op while already running) so repeated callers can't keep pushing
+// its 15s deadline back. Stopped when results render, when the player
+// leaves screen-pvp-wait (see show()), or when PVP is torn down
+// (resetPvp()) -- never left running into a later game.
+let _pvpResultsWatchdogTimer = null;
+function stopPvpResultsWatchdog(){
+  if(_pvpResultsWatchdogTimer){ clearInterval(_pvpResultsWatchdogTimer); _pvpResultsWatchdogTimer = null; }
+}
+function startPvpResultsWatchdog(){
+  if(_pvpResultsWatchdogTimer) return;
+  _pvpResultsWatchdogTimer = setInterval(()=>{
+    if(!PVP || PVP.resultsShown){ stopPvpResultsWatchdog(); return; }
+    PVP.resultsLoading = false;
+    onPvpRoomFinished();
+  }, 15000);
+}
+
 // Same fallback as startPvpWaitPolling above, for the lobby screen --
 // subscribePvpRoom's playersChannel.subscribe() takes no status callback,
 // so a dropped/never-connected Realtime subscription here was previously
@@ -1921,25 +2027,88 @@ async function revealPvpClue(qIndex){
   }catch(e){ console.warn("[quiz] PvP reveal_quiz_clue failed:", e); }
 }
 
+// How long onPvpRoomFinished waits for get_quiz_results before giving up on
+// that one attempt (bug: a request that never settles -- e.g. a dropped
+// mobile connection -- left resultsLoading stuck true forever, which then
+// made every later retry below a silent no-op for good, not just briefly).
+// 9s: comfortably above a normal round trip for this single indexed-room-id
+// call even on slow/flaky mobile data, but short enough that the 4s wait
+// polling (startPvpWaitPolling) gets another attempt well before a player
+// watching "N / N დაასრულა" would conclude the game is broken.
+const PVP_RESULTS_RPC_TIMEOUT_MS = 9000;
+
+// Console-only diagnostic for one failed attempt inside onPvpRoomFinished
+// (see call sites below) -- so a repeat of "player stuck on screen-pvp-wait"
+// is explainable from the console instead of guesswork: which room, which
+// attempt number (spans normal retries AND the watchdog's forced ones),
+// how long the player has been waiting for a first successful render, and
+// exactly which of the four ways this attempt failed.
+function logPvpResultsAttemptFailed(roomId, attempt, waitStartedAt, reason, detail){
+  const waitedMs = Date.now() - waitStartedAt;
+  console.warn(`[quiz] PvP results attempt #${attempt} failed after waiting ${waitedMs}ms (${reason}):`, { roomId, attempt, waitedMs, reason, detail });
+}
+
 // Two independent signals can call this for the same room (the quiz_rooms
 // Realtime "finished" event, and the renderPvpWaitCount fallback above,
 // itself driven by both the quiz_room_players subscription and the
 // interval poll) -- resultsShown guards against showing the results twice,
 // and resultsLoading guards against two overlapping get_quiz_results calls
 // when both signals fire within the same tick (resultsShown alone would
-// not catch that, since it is only set after a call succeeds, below).
+// not catch that, since it is only set after a call succeeds, below). The
+// watchdog started below adds a THIRD caller that doesn't play by that
+// guard at all -- it force-clears resultsLoading itself right before
+// calling in, specifically to recover from a resultsLoading that got stuck
+// for a reason neither guard above can see.
 async function onPvpRoomFinished(){
+  // Deliberately BEFORE the resultsLoading guard below, and reading nothing
+  // the failing path itself sets: this is "the room is finished" being
+  // asserted for the first time (by whichever caller got here first --
+  // normally renderPvpWaitCount's player-list fallback, but the Realtime
+  // "finished" event can call in directly too), so the recovery watchdog
+  // and the "how long has the player been waiting" clock for the
+  // diagnostics below both start here, unconditionally. If this sat behind
+  // the guard instead, a resultsLoading stuck true on the very first call
+  // -- for any reason, including ones we haven't found -- would also keep
+  // the watchdog from ever starting, defeating the whole point of it.
+  if(PVP && !PVP.resultsWaitStartedAt){
+    PVP.resultsWaitStartedAt = Date.now();
+    startPvpResultsWatchdog();
+  }
   if(!PVP || PVP.resultsShown || PVP.resultsLoading) return;
+  const roomId = PVP.roomId; // captured once -- safe to log/reuse even if PVP itself gets reset while this call is in flight
+  const waitStartedAt = PVP.resultsWaitStartedAt;
+  const attempt = (PVP.resultsAttempts = (PVP.resultsAttempts || 0) + 1);
   PVP.resultsLoading = true;
   let data, error;
   try{
-    ({ data, error } = await sb.rpc('get_quiz_results', { p_room_id: PVP.roomId }));
+    // Promise.resolve(...) adapts sb.rpc()'s thenable into a real Promise
+    // exactly once, so attaching .catch() below (to silence an unhandled-
+    // rejection warning if this loses the race) can't trigger a second
+    // request the way calling .catch()/.then() directly on the lazy
+    // postgrest-js builder twice could.
+    const rpcPromise = Promise.resolve(sb.rpc('get_quiz_results', { p_room_id: roomId }));
+    rpcPromise.catch(()=>{});
+    let timeoutId;
+    const timeoutPromise = new Promise((_, reject)=>{
+      timeoutId = setTimeout(()=>{
+        const err = new Error(`get_quiz_results timed out after ${PVP_RESULTS_RPC_TIMEOUT_MS}ms`);
+        err.isPvpResultsTimeout = true; // lets the catch below tell this apart from a thrown network/transport error
+        reject(err);
+      }, PVP_RESULTS_RPC_TIMEOUT_MS);
+    });
+    try{
+      ({ data, error } = await Promise.race([rpcPromise, timeoutPromise]));
+    } finally {
+      clearTimeout(timeoutId);
+    }
   }catch(e){
-    // Network/transport failure, not a server-side rejection -- same
-    // "stay retriable" contract as the two branches below: resultsShown
-    // is never touched here, so the next poll tick or Realtime event
-    // tries again instead of the player being stuck silently.
-    console.warn("[quiz] PvP get_quiz_results request failed:", e);
+    // Network/transport failure OR the timeout above -- same "stay
+    // retriable" contract as the two branches below: resultsShown is never
+    // touched here, so the next poll tick or Realtime event tries again
+    // instead of the player being stuck silently (and, for the timeout
+    // case specifically, instead of staying stuck on resultsLoading
+    // forever the way a never-settling request used to).
+    logPvpResultsAttemptFailed(roomId, attempt, waitStartedAt, e && e.isPvpResultsTimeout ? "rpc-timeout" : "rpc-error", (e && e.message) || e);
     if(PVP) PVP.resultsLoading = false;
     return;
   }
@@ -1949,6 +2118,7 @@ async function onPvpRoomFinished(){
     // server-side -- supabase/quiz_presence.sql's get_quiz_results then
     // raises exactly this message. Leaving resultsShown false lets the
     // Realtime event or the next poll retry; it must not be silenced here.
+    logPvpResultsAttemptFailed(roomId, attempt, waitStartedAt, "rpc-error", error.message || error);
     if(!/room not finished yet/.test(error.message || "")){
       showQuizToast("შედეგების ჩატვირთვა ვერ მოხერხდა.", 3500);
     }
@@ -1956,6 +2126,7 @@ async function onPvpRoomFinished(){
     return;
   }
   if(!data || !data.length){
+    logPvpResultsAttemptFailed(roomId, attempt, waitStartedAt, "empty-result");
     showQuizToast("შედეგების ჩატვირთვა ვერ მოხერხდა.", 3500);
     if(PVP) PVP.resultsLoading = false;
     return;
@@ -1974,9 +2145,11 @@ async function onPvpRoomFinished(){
     renderPvpResults(data[0]);
     clearPvpRoomRecoveryState();
     PVP.resultsShown = true;
+    stopPvpResultsWatchdog();
+    console.log(`[quiz] PvP results rendered after ${attempt} attempt(s)`, { roomId, attempts: attempt });
     show("screen-pvp-results");
   }catch(e){
-    console.error("[quiz] PvP results render failed -- will retry on next poll/Realtime tick:", e, { roomId: PVP.roomId, result: data[0] });
+    logPvpResultsAttemptFailed(roomId, attempt, waitStartedAt, "render-throw", { error: (e && e.message) || e, result: data[0] });
   }
   if(PVP) PVP.resultsLoading = false;
 }
@@ -2080,7 +2253,7 @@ $("#pvp-start-btn").addEventListener("click", async ()=>{
   const btn = $("#pvp-start-btn");
   btn.disabled = true; btn.textContent = "იწყება…";
   try{
-    const { error } = await sb.rpc('start_quiz_room', { p_room_id: PVP.roomId });
+    const { error } = await withTimeout(sb.rpc('start_quiz_room', { p_room_id: PVP.roomId }), 'start_quiz_room');
     if(error){
       showQuizToast("დაწყება ვერ მოხერხდა: " + pvpErrorMessage(error), 3500);
       btn.disabled = false; btn.textContent = "დაწყება";
@@ -2088,6 +2261,7 @@ $("#pvp-start-btn").addEventListener("click", async ()=>{
     // წარმატების შემთხვევაში quiz_rooms-ის Realtime UPDATE (status->active)
     // თავად გამოიძახებს onPvpRoomActive()-ს ყველასთვის, ჰოსტის ჩათვლით.
   }catch(e){
+    if(e && e.isUiActionTimeout) console.warn('[quiz] ' + e.message);
     showQuizToast("დაფიქსირდა შეცდომა.", 3500);
     btn.disabled = false; btn.textContent = "დაწყება";
   }
@@ -3288,6 +3462,8 @@ async function resumePvpRoom(roomId, row){
     started: true,
     resultsShown: false,
     resultsLoading: false,
+    resultsWaitStartedAt: null,
+    resultsAttempts: 0,
   };
   // enterPvpLobby (the "waiting" branch above) sets this itself -- this
   // branch builds PVP directly, so it must set it too, or the displayed
