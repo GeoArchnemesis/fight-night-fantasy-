@@ -122,6 +122,23 @@ function parseESPNMethod(comp: any): string {
   return ''
 }
 
+// "კვლავ card-ზეა" დამთხვევა: AND-ლოგიკა (ორივე მხარე უნდა ემთხვეოდეს) — ერთი ID-ს OR-მატჩი
+// false-positive-ს იძლევა, თუ headliner ბარელში დარჩა, მაგრამ ოპონენტი შეიცვალა
+// (UFC Fight Night: Adesanya vs Magomedov → Adesanya vs Kopylov, production incident 2026-12-05:
+// Adesanya-ს espn_id ორივე bout-ში ფიგურირებდა, ძველი fight 467 არასდროს ვოიდდებოდა).
+// name-pair fallback — თუ ESPN-მა ერთ-ერთი მხარის espn_id შეცვალა (არასტაბილურია).
+// auto.js-ში ზუსტად იგივე ფუნქციაა — ორივე ფაილი არ უნდა დაცილდეს ერთმანეთს.
+function sameBout(idsA: (string | null | undefined)[], namesA: (string | null | undefined)[], idsB: (string | null | undefined)[], namesB: (string | null | undefined)[]): boolean {
+  const a = (idsA || []).filter(Boolean).map(String)
+  const b = (idsB || []).filter(Boolean).map(String)
+  const bothIdsMatch = a.length === 2 && b.length === 2 && a.every(id => b.includes(id))
+  const na = (namesA || []).filter(Boolean) as string[]
+  const nb = (namesB || []).filter(Boolean) as string[]
+  const bothNamesMatch = na.length === 2 && nb.length === 2 &&
+    [...na].sort().join('|') === [...nb].sort().join('|')
+  return bothIdsMatch || bothNamesMatch
+}
+
 async function upsertFighter(f: any): Promise<number | null> {
   const slug = f.name.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-')
   const imageUrl = f.espn_id ? `https://a.espncdn.com/i/headshots/mma/players/full/${f.espn_id}.png` : null
@@ -476,12 +493,15 @@ async function cmdFetchResults(chatId: number): Promise<string> {
     const method = parseESPNMethod(comp)
     const round = comp.status?.period || ''
 
-    // ── დამთხვევა სახელით (წყვილით) — espn_id ხშირად ძველია/იცვლება, ID-only შედეგებს კარგავდა ──
     const espnNames = (comp.competitors || []).map((c: any) => _nnm(c.athlete?.fullName)).filter(Boolean)
     if (espnNames.length < 2) { lines.push(`⚠️ competitor სახელები აკლია ("${winnerName}") — გამოტოვება`); continue }
     const espnPairKey = [...espnNames].sort().join('|')
+    // (1) პირველი სრული pass: არა-void ბრძოლა იმავე წყვილით (ორივე მებრძოლის სახელით).
+    // განზრახ ორი ცალკე pass-ია (არა ერთიანი sameBout) — ეს არის გამარჯვებულის მინიჭების კოდი,
+    // და iteration order არ უნდა წყვეტდეს რომელი ჩანაწერი მოიგოს, თუ ერთი ID-ით ემთხვევა, მეორე სახელით.
     let match: any = dbFights.find((f: any) => !f.is_voided &&
       [_nnm(f.red?.name), _nnm(f.blue?.name)].sort().join('|') === espnPairKey)
+    // (2) fallback — espn_id-ით (ორივე მხარე), თუ სახელი ოდნავ განსხვავდება
     if (!match) {
       const ids = (comp.competitors || []).map((c: any) => String(c.id || '')).filter(Boolean)
       match = dbFights.find((f: any) => !f.is_voided && f.red?.espn_id && f.blue?.espn_id &&
@@ -506,23 +526,44 @@ async function cmdFetchResults(chatId: number): Promise<string> {
   // მხოლოდ როცა მთელი ივენთი დასრულებულია. DB-ში ჯერ კიდევ 'upcoming' ბრძოლა, რომელსაც ESPN card-ზე
   // შედეგი არ აქვს (მოხსნილი / canceled / no contest / draw) → is_voided:true; settlement-ი stake-ს დააბრუნებს.
   if (espnEvent.status?.type?.state === 'post') {
+    // card-ზე მყოფი ყველა მებრძოლის id/სახელი ცალ-ცალკე (წყვილის მიუხედავად) — რომ განვასხვაოთ
+    // "ოპონენტი შეიცვალა" (ერთი მხარე მაინც კვლავ card-ზეა) vs "ვერცერთი ვერ მოიძებნა"
+    // (უფრო საეჭვო — შესაძლოა ESPN-ის მხრიდან მონაცემის პრობლემა იყოს, არა რეალური გაუქმება).
+    const cardIds = new Set<string>()
+    const cardNames = new Set<string>()
+    for (const c of espnEvent.competitions) {
+      for (const x of (c.competitors || [])) {
+        if (x.id) cardIds.add(String(x.id))
+        const nm = _nnm(x.athlete?.fullName)
+        if (nm) cardNames.add(nm)
+      }
+    }
+
     for (const f of dbFights as any[]) {
       if (f.status !== 'upcoming' || f.is_voided || handledIds.has(f.id)) continue
       const rid = String(f.red?.espn_id || ''), bid = String(f.blue?.espn_id || '')
-      const pairKey = [_nnm(f.red?.name), _nnm(f.blue?.name)].sort().join('|')
-      // ESPN-ის bout: espn_id-ით, ან (ძველი/შეცვლილი espn_id-ის შემთხვევაში) ორივე მებრძოლის სახელით —
-      // „card-ზე აღარ არის" მხოლოდ მაშინ, თუ ვერცერთით ვერ ვიპოვეთ
+      const rName = _nnm(f.red?.name), bName = _nnm(f.blue?.name)
+      // sameBout-ს სჭირდება ან ორივე id, ან ორივე სახელი — ვტოვებთ მხოლოდ თუ არც ერთი წყვილი არ გვაქვს
+      const haveIdPair = !!(rid && bid)
+      const haveNamePair = !!(rName && bName)
+      if (!haveIdPair && !haveNamePair) { lines.push(`⚠️ ვოიდის შემოწმება ვერ ხერხდება (არც espn_id და არც სახელი სრულია): ${f.red?.name} vs ${f.blue?.name}`); continue }
+      // "card-ზეა" მხოლოდ თუ ორივე მხარე ემთხვევა (id-ით ან სახელით) — იხ. sameBout().
+      // ერთი ID-ს OR-მატჩი ამას გამოტოვებდა, თუ headliner დარჩა, ოპონენტი კი შეიცვალა.
       const comp = espnEvent.competitions.find((c: any) => {
-        const ids = (c.competitors || []).map((x: any) => String(x.id || ''))
-        if ((rid && ids.includes(rid)) || (bid && ids.includes(bid))) return true
-        const nm = (c.competitors || []).map((x: any) => _nnm(x.athlete?.fullName)).filter(Boolean)
-        return nm.length === 2 && [...nm].sort().join('|') === pairKey
+        const cIds = (c.competitors || []).map((x: any) => String(x.id || ''))
+        const cNames = (c.competitors || []).map((x: any) => _nnm(x.athlete?.fullName)).filter(Boolean)
+        return sameBout([rid, bid], [rName, bName], cIds, cNames)
       })
-      if (!comp && !rid && !bid) { lines.push(`⚠️ ვოიდის შემოწმება ვერ ხერხდება (espn_id აკლია): ${f.red?.name} vs ${f.blue?.name}`); continue }
 
       let reason = ''
       if (!comp) {
-        reason = 'ESPN card-იდან მოხსნილია (გაუქმებული)'
+        // წყვილი აღარ არსებობს, მაგრამ შეიძლება ერთი (ან ორივე) მხარე ცალ-ცალკე მაინც იყოს
+        // card-ზე, სხვა ოპონენტთან — ეს არის ჩანაცვლება, არა სრული გაუქმება.
+        const redOn = (rid && cardIds.has(rid)) || (rName && cardNames.has(rName))
+        const blueOn = (bid && cardIds.has(bid)) || (bName && cardNames.has(bName))
+        reason = (redOn || blueOn)
+          ? 'ერთი მებრძოლი კვლავ card-ზეა, ოპონენტი შეიცვალა (ჩანაცვლება)'
+          : 'ვერცერთი მებრძოლი ვერ მოიძებნა card-ზე (საეჭვო — შესაძლოა ESPN-ის მონაცემის პრობლემა იყოს)'
       } else {
         const tname = (comp.status?.type?.name || '').toUpperCase()
         const tdesc = (comp.status?.type?.description || '').toLowerCase()
